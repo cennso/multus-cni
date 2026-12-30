@@ -1,0 +1,10 @@
+# The thin Multus image with the same layout as upstream images/Dockerfile, on our pinned base.
+# The binaries are built before, one folder per architecture: bin-amd64/, bin-arm64/.
+FROM registry.cennso.com/cennso/static:3.25.0-alpine@sha256:0a773fa732b5e597d8c845680c3b8501596c44314786a62d6ffad7cf98ee5580
+ARG TARGETARCH
+LABEL org.opencontainers.image.source=https://github.com/cennso/multus-cni
+COPY bin-${TARGETARCH}/ /usr/src/multus-cni/bin/
+COPY LICENSE /usr/src/multus-cni/LICENSE
+COPY bin-${TARGETARCH}/install_multus bin-${TARGETARCH}/thin_entrypoint bin-${TARGETARCH}/kubeconfig_generator bin-${TARGETARCH}/cert-approver /
+WORKDIR /
+ENTRYPOINT ["/thin_entrypoint"]

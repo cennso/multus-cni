@@ -1,0 +1,49 @@
+# Mirrors k8snetworkplumbingwg/multus-cni (master and the v* release tags) into this fork and
+# disables the upstream workflows that came with it. Our patched releases are on cennso-v* branches
+# with v*-cennso.N tags; the mirror never touches them.
+name: Sync
+
+on:
+  schedule:
+    - cron: "41 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency: sync
+
+jobs:
+  mirror:
+    runs-on: ubuntu-24.04
+    steps:
+      # The CI bot token: the workflow token can't push commits that touch .github/workflows, which
+      # upstream changes; this one needs contents and workflows write on this repo.
+      - name: Mirror upstream
+        env:
+          MIRROR_TOKEN: ${{ secrets.CENNSO_GH_CI_BOT_READ_WRITE_TOKEN }}
+        run: |
+          git init -q mirror && cd mirror
+          git fetch -q --no-tags https://github.com/k8snetworkplumbingwg/multus-cni.git \
+            '+refs/heads/master:refs/heads/master' \
+            'refs/tags/v*:refs/tags/v*'
+          # master follows upstream even if it force-pushes; a tag that moved upstream fails here.
+          git push -q "https://x-access-token:${MIRROR_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            '+refs/heads/master:refs/heads/master' \
+            'refs/tags/v*:refs/tags/v*'
+
+      # Upstream's scheduled workflows only run on the default branch (cennso), but most of the
+      # others run on pushes to master. Keep only this branch's workflows enabled.
+      - name: Disable upstream workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows" --paginate \
+            -q '.workflows[] | select(.state == "active")
+                | select(.path | test("^\\.github/workflows/(sync|build)\\.yaml$") | not)
+                | "\(.id) \(.path)"' |
+            while read -r id path; do
+              echo "disabling $path"
+              gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$id/disable"
+            done
