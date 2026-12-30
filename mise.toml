@@ -1,0 +1,105 @@
+# Tasks to maintain this fork by hand. Run them from a checkout of the cennso branch:
+#   mise run sync                      mirror upstream master and v* tags into this fork
+#   mise run test <ref>                run the unit tests of a branch or tag (as root, needs sudo)
+#   mise run build <tag> [--no-push]   build the thin image from a v<version>-cennso.<n> tag
+# The Go version comes from the go.mod of the ref, so it always matches what upstream uses.
+
+[env]
+UPSTREAM = "https://github.com/k8snetworkplumbingwg/multus-cni.git"
+FORK = "git@github.com:cennso/multus-cni.git"
+IMAGE = "registry.cennso.com/cennso/external/k8snetworkplumbingwg/multus-cni"
+
+[tasks.sync]
+description = "Mirror upstream master and the v* tags into this fork"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+git init -q --bare "$tmp"
+git -C "$tmp" fetch -q --no-tags "$UPSTREAM" \
+  '+refs/heads/master:refs/heads/master' \
+  'refs/tags/v*:refs/tags/v*'
+# master follows upstream even if it force-pushes. A tag that moved upstream fails here, and our
+# v*-cennso.N tags are not touched because upstream doesn't have them.
+git -C "$tmp" push "$FORK" '+refs/heads/master:refs/heads/master' 'refs/tags/v*:refs/tags/v*'
+git fetch -q --tags origin
+'''
+
+[tasks.test]
+description = "Run the unit tests of a branch or tag as root"
+usage = 'arg "<ref>" help="Branch or tag, e.g. cennso-v4.3.2 or fix/get-pod-timeout"'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+ref="${usage_ref:?}"
+git fetch -q origin
+tmp="$(mktemp -d)"
+trap 'git worktree remove --force "$tmp/src" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+git worktree add -q --detach "$tmp/src" "$(git rev-parse --verify "origin/$ref^{commit}" 2>/dev/null || git rev-parse --verify "$ref^{commit}")"
+cd "$tmp/src"
+go="go@$(awk '/^go /{print $2}' go.mod)"
+# Many tests create network namespaces, so they need root: compile as the user, run with sudo.
+failed=0
+for pkg in $(mise x "$go" -- go list ./... | grep -v /e2e); do
+  dir="${pkg#gopkg.in/k8snetworkplumbingwg/multus-cni.v4/}"
+  [ -n "$(mise x "$go" -- go list -f '{''{len .TestGoFiles}}{''{len .XTestGoFiles}}' "$pkg" | tr -d 0)" ] || continue
+  mise x "$go" -- go test -c -o "$tmp/pkg.test" "$pkg"
+  if (cd "$dir" && sudo "$tmp/pkg.test" >"$tmp/out.txt" 2>&1); then
+    echo "ok    $dir"
+  else
+    echo "FAIL  $dir"; tail -30 "$tmp/out.txt"; failed=1
+  fi
+done
+exit "$failed"
+'''
+
+[tasks.build]
+description = "Build the thin image from a v<version>-cennso.<n> tag and push it"
+usage = '''
+arg "<tag>" help="Release tag of this fork, e.g. v4.3.2-cennso.1"
+flag "--no-push" help="Build linux/amd64 only, load it into the local Docker and check it; push nothing"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+tag="${usage_tag:?}"
+[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-cennso\.[0-9]+$ ]] || { echo "not a cennso release tag: $tag" >&2; exit 1; }
+git fetch -q --tags origin
+git rev-parse -q --verify "refs/tags/$tag" >/dev/null || { echo "tag $tag not found, push it first" >&2; exit 1; }
+
+if [ "${usage_no_push:-false}" != "true" ] && docker buildx imagetools inspect "$IMAGE:$tag" >/dev/null 2>&1; then
+  # A rebuild gives the tag a new digest and leaves the pinned one untagged. Make a new -cennso.N tag.
+  echo "$IMAGE:$tag exists already" >&2
+  exit 1
+fi
+
+tmp="$(mktemp -d)"
+trap 'git worktree remove --force "$tmp/src" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+git worktree add -q --detach "$tmp/src" "refs/tags/$tag"
+mkdir "$tmp/ctx"
+cp images/Dockerfile.thin "$tmp/ctx/Dockerfile"
+cp "$tmp/src/LICENSE" "$tmp/ctx/LICENSE"
+
+arches="amd64 arm64"
+[ "${usage_no_push:-false}" != "true" ] || arches="amd64"
+go="go@$(awk '/^go /{print $2}' "$tmp/src/go.mod")"
+for arch in $arches; do
+  (cd "$tmp/src" && rm -rf bin && TARGETPLATFORM="linux/$arch" VERSION="$tag" mise x "$go" -- ./hack/build-go.sh >/dev/null)
+  mv "$tmp/src/bin" "$tmp/ctx/bin-$arch"
+done
+
+if [ "${usage_no_push:-false}" = "true" ]; then
+  ref="multus-cni:$tag"
+  docker buildx build -q --platform linux/amd64 --provenance=false --load -t "$ref" "$tmp/ctx" >/dev/null
+else
+  docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --push \
+    --metadata-file "$tmp/meta.json" -t "$IMAGE:$tag" "$tmp/ctx"
+  ref="$IMAGE@$(jq -r '."containerimage.digest"' "$tmp/meta.json")"
+fi
+
+help="$(docker run --rm "$ref" --help 2>&1 || true)"
+grep -q -- --pod-request-timeout-ms <<<"$help" || { echo "the image has no --pod-request-timeout-ms" >&2; exit 1; }
+docker run --rm --entrypoint /usr/src/multus-cni/bin/multus "$ref" -version
+echo "built $ref"
+'''
