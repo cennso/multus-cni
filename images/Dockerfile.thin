@@ -7,4 +7,7 @@ COPY bin-${TARGETARCH}/ /usr/src/multus-cni/bin/
 COPY LICENSE /usr/src/multus-cni/LICENSE
 COPY bin-${TARGETARCH}/install_multus bin-${TARGETARCH}/thin_entrypoint bin-${TARGETARCH}/kubeconfig_generator bin-${TARGETARCH}/cert-approver /
 WORKDIR /
+# The base runs as 65532. Multus writes its binary and configuration to the CNI folders of the host,
+# which only root can do, as in the upstream image.
+USER 0
 ENTRYPOINT ["/thin_entrypoint"]

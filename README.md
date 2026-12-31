@@ -23,10 +23,10 @@ The upstream GitHub workflows are disabled in this fork; nothing runs in GitHub 
 You need Docker with buildx, sudo for the tests, and `docker login registry.cennso.com` with push rights.
 
 1. Run `mise run sync` to get the upstream tag.
-2. Create `cennso-v<version>` from the upstream tag `v<version>` and cherry-pick the patches with `git cherry-pick -x`.
-3. Tag it `v<version>-cennso.1` and push the branch and the tag.
-4. Run `mise run test cennso-v<version>`.
-5. Run `mise run build v<version>-cennso.1 --no-push` to build and check the image locally.
+2. Create `cennso-v<version>` from the upstream tag `v<version>`, cherry-pick the patches with `git cherry-pick -x`, and push the branch.
+3. Run `mise run test cennso-v<version>`.
+4. Run `mise run build-dev cennso-v<version>`. It pushes `registry.cennso.com/cennso-dev/external/k8snetworkplumbingwg/multus-cni:v<version>-dev-<commit>` for amd64 and arm64. Test it on a Core Cluster.
+5. Tag the tested commit `v<version>-cennso.1` and push the tag.
 6. Run `mise run build v<version>-cennso.1`. It pushes `registry.cennso.com/cennso/external/k8snetworkplumbingwg/multus-cni:<tag>` for amd64 and arm64 and prints the digest.
 
 A pushed tag is never rebuilt. To change a release, make a new `-cennso.<n+1>` tag.

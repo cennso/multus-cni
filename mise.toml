@@ -2,12 +2,14 @@
 #   mise run sync                      mirror upstream master and v* tags into this fork
 #   mise run test <ref>                run the unit tests of a branch or tag (as root, needs sudo)
 #   mise run build <tag> [--no-push]   build the thin image from a v<version>-cennso.<n> tag
+#   mise run build-dev <ref>           build a branch or commit and push it to cennso-dev for testing
 # The Go version comes from the go.mod of the ref, so it always matches what upstream uses.
 
 [env]
 UPSTREAM = "https://github.com/k8snetworkplumbingwg/multus-cni.git"
 FORK = "git@github.com:cennso/multus-cni.git"
 IMAGE = "registry.cennso.com/cennso/external/k8snetworkplumbingwg/multus-cni"
+IMAGE_DEV = "registry.cennso.com/cennso-dev/external/k8snetworkplumbingwg/multus-cni"
 
 [tasks.sync]
 description = "Mirror upstream master and the v* tags into this fork"
@@ -67,39 +69,27 @@ tag="${usage_tag:?}"
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-cennso\.[0-9]+$ ]] || { echo "not a cennso release tag: $tag" >&2; exit 1; }
 git fetch -q --tags origin
 git rev-parse -q --verify "refs/tags/$tag" >/dev/null || { echo "tag $tag not found, push it first" >&2; exit 1; }
-
-if [ "${usage_no_push:-false}" != "true" ] && docker buildx imagetools inspect "$IMAGE:$tag" >/dev/null 2>&1; then
+if [ "${usage_no_push:-false}" = "true" ]; then
+  exec scripts/build-image.sh "refs/tags/$tag" "$tag" "$IMAGE" load
+fi
+if docker buildx imagetools inspect "$IMAGE:$tag" >/dev/null 2>&1; then
   # A rebuild gives the tag a new digest and leaves the pinned one untagged. Make a new -cennso.N tag.
   echo "$IMAGE:$tag exists already" >&2
   exit 1
 fi
+exec scripts/build-image.sh "refs/tags/$tag" "$tag" "$IMAGE" push
+'''
 
-tmp="$(mktemp -d)"
-trap 'git worktree remove --force "$tmp/src" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
-git worktree add -q --detach "$tmp/src" "refs/tags/$tag"
-mkdir "$tmp/ctx"
-cp images/Dockerfile.thin "$tmp/ctx/Dockerfile"
-cp "$tmp/src/LICENSE" "$tmp/ctx/LICENSE"
-
-arches="amd64 arm64"
-[ "${usage_no_push:-false}" != "true" ] || arches="amd64"
-go="go@$(awk '/^go /{print $2}' "$tmp/src/go.mod")"
-for arch in $arches; do
-  (cd "$tmp/src" && rm -rf bin && TARGETPLATFORM="linux/$arch" VERSION="$tag" mise x "$go" -- ./hack/build-go.sh >/dev/null)
-  mv "$tmp/src/bin" "$tmp/ctx/bin-$arch"
-done
-
-if [ "${usage_no_push:-false}" = "true" ]; then
-  ref="multus-cni:$tag"
-  docker buildx build -q --platform linux/amd64 --provenance=false --load -t "$ref" "$tmp/ctx" >/dev/null
-else
-  docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --push \
-    --metadata-file "$tmp/meta.json" -t "$IMAGE:$tag" "$tmp/ctx"
-  ref="$IMAGE@$(jq -r '."containerimage.digest"' "$tmp/meta.json")"
-fi
-
-help="$(docker run --rm "$ref" --help 2>&1 || true)"
-grep -q -- --pod-request-timeout-ms <<<"$help" || { echo "the image has no --pod-request-timeout-ms" >&2; exit 1; }
-docker run --rm --entrypoint /usr/src/multus-cni/bin/multus "$ref" -version
-echo "built $ref"
+[tasks.build-dev]
+description = "Build the thin image of a branch or commit and push it to cennso-dev for testing"
+usage = 'arg "<ref>" help="Branch or commit, e.g. cennso-v4.3.2"'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+ref="${usage_ref:?}"
+git fetch -q --tags origin
+commit="$(git rev-parse --verify "origin/$ref^{commit}" 2>/dev/null || git rev-parse --verify "$ref^{commit}")"
+# v4.3.2-dev-739cc847: the upstream release the commit is based on, and the commit.
+base="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' "$commit")"
+exec scripts/build-image.sh "$commit" "$base-dev-$(git rev-parse --short=8 "$commit")" "$IMAGE_DEV" push
 '''
